@@ -1,0 +1,337 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'EOF_F'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "SurveyMap"
+          include ":app"
+          EOF_F
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_F'
+          plugins { id "com.android.application" version "8.5.2" }
+          android {
+              namespace "com.example.surveymap"
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.example.surveymap"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 35
+                  versionName "3.3"
+              }
+              signingConfigs {
+                  debug {
+                      storeFile file("key.p12")
+                      storePassword "android"
+                      keyAlias "k"
+                      keyPassword "android"
+                  }
+              }
+          }
+          EOF_F
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_F'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <application android:label="المسح الحراري" android:icon="@drawable/icon" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_F
+          mkdir -p app/src/main/java/com/example/surveymap
+          cat > app/src/main/java/com/example/surveymap/MainActivity.java <<'EOF_F'
+          package com.example.surveymap;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.MediaStore;
+          import android.content.ContentValues;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+              private WebView report;
+              private ValueCallback<Uri[]> picker;
+              private Uri photo;
+
+              @Override
+              protected void onActivityResult(int code, int result, Intent data) {
+                  super.onActivityResult(code, result, data);
+                  if (code != 2 || picker == null) return;
+                  Uri picked = null;
+                  if (result == RESULT_OK) picked = (data != null && data.getData() != null) ? data.getData() : photo;
+                  picker.onReceiveValue(picked == null ? null : new Uri[]{picked});
+                  picker = null;
+              }
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  final WebView web = new WebView(this);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setGeolocationEnabled(true);
+                  s.setUserAgentString(s.getUserAgentString() + " SurveyMap/0.6");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl()));
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
+                          cb.invoke(origin, true, false);
+                      }
+
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = cb;
+                          photo = null;
+                          String[] types = params.getAcceptTypes();
+                          if (types.length > 0 && !types[0].startsWith("image")) {
+                              Intent doc = new Intent(Intent.ACTION_GET_CONTENT);
+                              doc.addCategory(Intent.CATEGORY_OPENABLE);
+                              doc.setType("*/*");
+                              startActivityForResult(Intent.createChooser(doc, "CSV"), 2);
+                              return true;
+                          }
+                          Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                          pick.addCategory(Intent.CATEGORY_OPENABLE);
+                          pick.setType("image/*");
+                          Intent chooser = Intent.createChooser(pick, "صورة");
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.Images.Media.DISPLAY_NAME, "survey_" + System.currentTimeMillis() + ".jpg");
+                              values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                              photo = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                              Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                              camera.putExtra(MediaStore.EXTRA_OUTPUT, photo);
+                              camera.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                              chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{camera});
+                          }
+                          startActivityForResult(chooser, 2);
+                          return true;
+                      }
+                  });
+                  web.addJavascriptInterface(new Object() {
+                      @JavascriptInterface
+                      public void printReport(String html) {
+                          runOnUiThread(() -> {
+                              report = new WebView(MainActivity.this);
+                              report.setWebViewClient(new WebViewClient() {
+                                  @Override
+                                  public void onPageFinished(WebView v, String url) {
+                                      android.print.PrintManager pm = (android.print.PrintManager) getSystemService(PRINT_SERVICE);
+                                      pm.print("survey-report", v.createPrintDocumentAdapter("survey-report"),
+                                              new android.print.PrintAttributes.Builder().build());
+                                  }
+                              });
+                              report.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+                          });
+                      }
+
+                      @JavascriptInterface
+                      public boolean saveFile(String name, String text) {
+                          if (Build.VERSION.SDK_INT < 29) {
+                              Intent i = new Intent(Intent.ACTION_SEND);
+                              i.setType("text/plain");
+                              i.putExtra(Intent.EXTRA_TEXT, text);
+                              startActivity(Intent.createChooser(i, name));
+                              return true;
+                          }
+                          try {
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                              values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                              Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                              try (java.io.OutputStream o = getContentResolver().openOutputStream(uri)) {
+                                  o.write(text.getBytes("UTF-8"));
+                              }
+                              return true;
+                          } catch (Exception e) {
+                              return false;
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public void loadWayback() {
+                          new Thread(() -> {
+                              try (java.io.InputStream in = new java.net.URL(
+                                      "https://s3-us-west-2.amazonaws.com/config.maptiles.arcgis.com/waybackconfig.json").openStream()) {
+                                  java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                                  byte[] buf = new byte[8192];
+                                  for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                                  String json = new org.json.JSONObject(out.toString("UTF-8")).toString();
+                                  web.post(() -> web.evaluateJavascript("onWayback(" + json + ")", null));
+                              } catch (Exception ignored) {
+                              }
+                          }).start();
+                      }
+
+                      @JavascriptInterface
+                      public void shareCsv(String csv) {
+                          Intent i = new Intent(Intent.ACTION_SEND);
+                          i.setType("text/plain");
+                          i.putExtra(Intent.EXTRA_TEXT, csv);
+                          startActivity(Intent.createChooser(i, "CSV"));
+                      }
+                  }, "Android");
+                  if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                              Manifest.permission.ACCESS_COARSE_LOCATION}, 1);
+                  }
+                  setContentView(web);
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+          }
+          EOF_F
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/index.html <<'EOF_F'
+          <!doctype html>
+          <html lang="ar" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <title>المسح الحراري</title>
+          <link rel="stylesheet" href="leaflet.css">
+          <script>window.onerror=m=>{const i=document.getElementById("info");if(i)i.textContent="خطأ: "+m}</script>
+          <script src="leaflet.js"></script>
+          <script src="proj4.js"></script>
+          <script src="geotiff.js"></script>
+          <link rel="stylesheet" href="maplibre.css">
+          <script src="maplibre.js"></script>
+          <style>
+          html,body{margin:0;height:100%;font-family:system-ui,sans-serif}
+          body{display:flex;flex-direction:column}
+          #map{flex:1}
+          #info{padding:8px 12px;background:#111;color:#fff;font-size:14px}
+          #bar{display:flex;gap:6px;padding:8px;background:#111;flex-wrap:wrap}
+          button{flex:1;min-width:30%;padding:11px;border:0;border-radius:8px;font-size:14px;background:#2b2b2b;color:#fff}
+          button.on{background:#d98e04}
+          #projects,#search,#dates{display:flex;gap:6px;background:#111}
+          #q,#date,#proj{flex:1;min-width:0;padding:9px;border:0;border-radius:8px;font-size:14px}
+          #projects button,#search button{flex:0 0 auto;min-width:70px;padding:9px}
+          .leaflet-popup-content img{max-width:200px;max-height:200px;display:block;margin:6px 0}
+          .leaflet-popup-content button{color:#fff;width:100%;margin-top:6px}
+          #panel,#view3d{position:fixed;inset:0;z-index:2000;background:#111;color:#fff;display:flex;flex-direction:column}
+          #panel[hidden],#view3d[hidden]{display:none}
+          #out{flex:1;overflow:auto;padding:16px;white-space:pre-wrap;line-height:1.7}
+          #panel button,#view3d button{flex:0 0 auto;margin:8px}
+          #gl{flex:1;direction:ltr}
+          #swipe{margin:0;padding:6px 12px;background:#111}
+          button{padding:8px}
+          #bar{display:block;padding:0}
+          .page{display:flex;flex-wrap:wrap;gap:6px;padding:8px}
+          .page[hidden]{display:none}
+          .page>div{flex-basis:100%;padding:0!important}
+          #cat{flex-basis:100%;padding:9px;border:0;border-radius:8px}
+          #tabs{display:flex;border-top:1px solid #333}
+          #tabs button{flex:1;min-width:0;border-radius:0;background:#111;padding:12px 2px;font-size:13px}
+          #tabs button.on{background:#111;color:#ffb000;border-top:3px solid #ffb000}
+          .views{display:flex;gap:6px;padding:0 8px}
+          .views button{margin:4px 0!important}
+          #stop{flex:0 0 auto;background:#b3261e;border-radius:0}
+          #stop[hidden]{display:none}
+          #res{position:fixed;inset:0;z-index:1900;background:#111;color:#fff;display:flex;flex-direction:column}
+          #res[hidden]{display:none}
+          #cards{flex:1;overflow:auto;padding:8px}
+          .card{border:2px solid;border-radius:12px;padding:12px;margin-bottom:10px;line-height:1.8}
+          .card button{margin-top:8px;margin-left:8px;min-width:40%}
+          #resclose{flex:0 0 auto;margin:8px}
+          .page{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;background:#12151c}
+          .page[hidden]{display:none}
+          .page>div,#run,#cat{grid-column:1/-1}
+          .page button{min-width:0;border-radius:14px;background:linear-gradient(#262c3a,#1c212c);border:1px solid #343c4e;font-size:13px;padding:8px 4px}
+          .page button .ic{display:block;font-size:20px;line-height:1.4}
+          .page button.on{background:#d98e04;border-color:#ffb000}
+          #run{background:linear-gradient(135deg,#b0279a,#6b1fb0)!important;border:0!important;font-size:16px!important}
+          #clr{border-color:#7a2e2e!important}
+          #tabs button{background:#0d0f14!important}
+          #rec{position:fixed;inset:0;z-index:1950;background:#111;color:#fff;display:flex;flex-direction:column;gap:8px;padding:12px;overflow:auto}
+          #rec[hidden]{display:none}
+          #recbody{display:flex;flex-direction:column;gap:8px;line-height:1.7}
+          #recbody select,#recbody textarea{padding:11px;border:0;border-radius:10px;font:inherit}
+          #recbody textarea{min-height:110px}
+          #rec>button{flex:0 0 auto}
+          #simple{display:flex;gap:8px;padding:8px;background:#0d0f14}
+          #simple button{border-radius:14px;padding:14px 6px;font-size:15px;min-width:0}
+          #sscan{flex:2!important;background:linear-gradient(135deg,#b0279a,#6b1fb0)!important;font-size:18px!important}
+          #smore{flex:.8!important}
+          #tabs[hidden]{display:none}
+          #hbox{display:flex;align-items:center;gap:6px;padding:6px 10px;background:#111;color:#fff;font-size:13px}
+          #hbox[hidden]{display:none}
+          #hbox i{flex:1;height:12px;border-radius:6px;background:linear-gradient(90deg,#140b5a,#1e5ac8,#00bebe,#5ac846,#fadc28,#f57814,#be141e)}
+          #hbox input{width:90px}
+          .num{width:26px;height:26px;border-radius:50%;border:2px solid #fff;color:#fff;font-weight:bold;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px #000}
+          .maplibregl-popup-content button{color:#fff;margin-top:6px;width:100%}
+          .hint{background:#1c2533;border-radius:10px;padding:8px 10px;margin:8px 0;line-height:1.7}
+          #simple button[hidden]{display:none}
+          .views{flex-wrap:wrap}
+          .views button{flex:1 1 28%;min-width:0;margin:3px 0!important;padding:8px 4px}
+          .page button{padding:5px 4px}
+          .page button .ic{font-size:17px}
+          #run .ic{display:none}
+          body{background:#0b0e14;color:#e8ecf4}
+          #info{background:#0b0e14;font-size:13px;text-align:center;padding:9px 14px;border-bottom:1px solid #222a3a}
+          #bar{background:#0b0e14;border-radius:20px 20px 0 0;box-shadow:0 -6px 20px #0008;margin-top:-14px;position:relative;z-index:1000}
+          #simple{background:transparent;padding:10px;gap:8px}
+          #simple button,#sscan{flex:1!important;min-width:0;padding:10px 4px;font-size:13px!important;border-radius:16px;background:linear-gradient(160deg,#232b3d,#171d2a)!important;border:1px solid #33405c;box-shadow:0 3px 8px #0006}
+          #simple #sscan{background:linear-gradient(135deg,#ff9d2e,#e0465f)!important;border:0;font-weight:bold}
+          #simple #sai{background:linear-gradient(135deg,#17a589,#1f6f9c)!important;border:0}
+          button:active{transform:scale(.96)}
+          .page{background:#0b0e14}
+          .card{background:#141a26;border-width:0 5px 0 0;border-style:solid;box-shadow:0 4px 12px #0007;border-radius:16px}
+          .card button{border-radius:12px;background:#283248}
+          #res,#rec,#panel{background:#0b0e14}
+          .leaflet-bar a,.leaflet-control-layers{background:#171d2a!important;color:#fff!important;border-radius:12px!important;border:1px solid #33405c!important}
+          .leaflet-control-layers-expanded{padding:10px!important}
+          header{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;background:linear-gradient(120deg,#1b2440,#3a1f4f 60%,#5a2a2a)}
+          header b{font-size:18px;color:#ffc14d}
+          header span{font-size:12px;color:#c9d1e3}
+          .layers{display:flex;gap:6px;overflow-x:auto;padding:10px 10px 0}
+          .layers button{flex:1 0 auto;min-width:58px;padding:9px 10px;border-radius:20px;border:1px solid #3c5a4a;background:#101a16;color:#cfe8da;font-size:13px}
+          .layers button.on{background:#e8a317;border-color:#e8a317;color:#111;font-weight:bold}
+          #view3d .layers{padding:8px}
+          #side{position:fixed;left:8px;top:35%;z-index:1100;display:flex;flex-direction:column;gap:8px}
+          #side button{flex:0 0 52px;min-width:0;width:52px;height:52px;border-radius:50%;border:1px solid #e8a31788;background:#101a16e6;color:#fff;font-size:9px;padding:0;line-height:1.2}
+          #side b{display:block;font-size:18px;color:#e8a317}
+          .leaflet-top.leaflet-left .leaflet-control-zoom{display:none}
+          @font-face{font-family:deco;src:url(deco.woff2)}
+          #brand,#simple button,#tabs button,.layers button,.card{font-family:deco,system-ui,sans-serif}
+          #brand{text-align:center;font-size:24px;padding:6px;background:linear-gradient(90deg,#ffcf4a,#ff7a59,#e84a9a,#59b8ff,#4be0a0);-webkit-background-clip:text;background-clip:text;color:transparent}
+          #tcard{padding:10px 14px;background:#101a16;color:#ffd76a;text-align:center;line-height:1.7}
+          #tcard[hidden]{display:none}
+          #mineral
